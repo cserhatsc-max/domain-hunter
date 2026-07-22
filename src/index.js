@@ -127,12 +127,18 @@ function isPremium(result) {
 }
 
 async function checkDomain(domain, env) {
-  const result = await porkbun(`/domain/checkDomain/${encodeURIComponent(domain)}`, env);
+  const result = await porkbun(
+    `/domain/checkDomain/${encodeURIComponent(domain)}`,
+    env
+  );
+
+  const data = result.response ?? result;
+
   return {
     domain,
-    available: isAvailable(result),
-    priceUsd: getPrice(result),
-    premium: isPremium(result),
+    available: isAvailable(data),
+    priceUsd: getPrice(data),
+    premium: isPremium(data),
     registrar: "Porkbun",
     checkedAt: new Date().toISOString(),
     rawStatus: result.status ?? null,
