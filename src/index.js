@@ -110,20 +110,65 @@ async function porkbun(path, env, body = {}) {
   return data;
 }
 
-function getPrice(result) {
-  const raw = result.price ?? result.cost ?? result.registrationPrice ?? result.amount;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
+function unwrapPorkbun(result) {
+  return result?.response ?? result?.data ?? result;
 }
 
 function isAvailable(result) {
-  const raw = String(result.avail ?? result.available ?? "").toLowerCase();
-  return ["yes", "true", "available", "1"].includes(raw);
+  const data = unwrapPorkbun(result);
+
+  const value =
+    data?.avail ??
+    data?.available ??
+    data?.availability ??
+    data?.status;
+
+  if (typeof value === "boolean") return value;
+
+  const text = String(value ?? "").toLowerCase().trim();
+
+  return (
+    text === "yes" ||
+    text === "true" ||
+    text === "available"
+  );
+}
+
+function getPrice(result) {
+  const data = unwrapPorkbun(result);
+
+  const raw =
+    data?.price ??
+    data?.priceUsd ??
+    data?.registrationPrice ??
+    data?.registration_price ??
+    data?.prices?.registration ??
+    data?.prices?.register ??
+    data?.pricing?.registration ??
+    data?.pricing?.register;
+
+  if (raw === null || raw === undefined || raw === "") return null;
+
+  const cleaned = String(raw).replace(/[^0-9.]/g, "");
+  const price = Number(cleaned);
+
+  return Number.isFinite(price) ? price : null;
 }
 
 function isPremium(result) {
-  const raw = result.premium ?? result.isPremium ?? false;
-  return raw === true || String(raw).toLowerCase() === "true" || String(raw) === "1";
+  const data = unwrapPorkbun(result);
+
+  const value =
+    data?.premium ??
+    data?.isPremium ??
+    data?.premiumDomain ??
+    data?.is_premium;
+
+  if (typeof value === "boolean") return value;
+
+  const text = String(value ?? "").toLowerCase().trim();
+
+  return text === "yes" || text === "true" || text === "premium";
 }
 
 async function checkDomain(domain, env) {
