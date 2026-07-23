@@ -232,6 +232,59 @@ async function previewPurchase(domain, env) {
     };
   }
 
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + QUOTE_TTL_SECONDS * 1000;
+  const finalPrice = Number(checked.priceUsd.toFixed(2));
+  const finalCost = usdToPorkbunCost(finalPrice);
+
+  const confirmationPhrase = `AL ${domain} ${finalPrice.toFixed(2)}`;
+
+  const quote = {
+    domain,
+    priceUsd: finalPrice,
+    cost: finalCost,
+    issuedAt,
+    expiresAt,
+    autoRenew: false,
+  };
+
+  const quoteToken = await createQuoteToken(quote, env);
+
+  return {
+    allowed: true,
+    domain,
+    priceUsd: quote.priceUsd,
+    cost: quote.cost,
+    maxPerDomainUsd: maxPerDomain,
+    autoRenew: false,
+    checkedAt: checked.checkedAt,
+    expiresAt: new Date(expiresAt).toISOString(),
+    confirmationPhrase,
+    quoteToken,
+    rule: "No response means no purchase. Purchase requires an explicit, exact AL confirmation before expiry.",
+  };
+}
+  const checked = await checkDomain(domain, env);
+  const maxPerDomain = Number(env.MAX_DOMAIN_PRICE_USD || "15");
+
+  const reasons = [];
+
+  if (!checked.available) reasons.push("Domain is not available.");
+  if (checked.premium) reasons.push("Premium domains are blocked.");
+  if (checked.priceUsd == null) reasons.push("Price could not be verified.");
+
+  if (checked.priceUsd != null && checked.priceUsd > maxPerDomain) {
+    reasons.push(`Price exceeds per-domain limit of $${maxPerDomain}.`);
+  }
+
+  if (reasons.length) {
+    return {
+      allowed: false,
+      reasons,
+      checked,
+    };
+  }
+
   const quotedCost = usdToPorkbunCost(checked.priceUsd);
 
   const dryRun = await porkbun(
