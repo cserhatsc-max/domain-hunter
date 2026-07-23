@@ -1,6 +1,6 @@
 const PORKBUN_BASE = "https://api.porkbun.com/api/json/v3";
 const QUOTE_TTL_SECONDS = 30 * 60;
-const BUILD_VERSION = "preview-no-dryrun-v2";
+const BUILD_VERSION = "approve-link-v1";
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -13,6 +13,25 @@ function jsonResponse(data, status = 200) {
       "access-control-allow-methods": "GET, POST, OPTIONS",
     },
   });
+}
+
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
 }
 
 function normalizeDomain(input) {
@@ -212,7 +231,7 @@ async function checkDomain(domain, env) {
   };
 }
 
-async function previewPurchase(domain, env) {
+async function previewPurchase(domain, env, origin = "") {
   const checked = await checkDomain(domain, env);
   const maxPerDomain = Number(env.MAX_DOMAIN_PRICE_USD || "15");
 
@@ -252,6 +271,9 @@ async function previewPurchase(domain, env) {
   };
 
   const quoteToken = await createQuoteToken(quote, env);
+  const approveLink = origin
+    ? `${origin}/approve?quoteToken=${encodeURIComponent(quoteToken)}`
+    : null;
 
   return {
     buildVersion: BUILD_VERSION,
@@ -266,8 +288,135 @@ async function previewPurchase(domain, env) {
     expiresAt: new Date(expiresAt).toISOString(),
     confirmationPhrase,
     quoteToken,
-    rule: "No response means no purchase. Purchase requires an explicit, exact AL confirmation before expiry.",
+    approveLink,
+    rule: "Opening the link does not purchase. Purchase requires pressing the approval button before expiry.",
   };
+}
+
+async function purchaseFromQuote(quote, env, idempotencyKey) {
+  const freshPreview = await previewPurchase(quote.domain, env, "");
+
+  if (!freshPreview.allowed) {
+    throw new Error(
+      `Fresh preview blocked purchase: ${(freshPreview.reasons || []).join(", ")}`
+    );
+  }
+
+  if (freshPreview.priceUsd > quote.priceUsd) {
+    throw new Error(
+      `Price increased after approval. Approved: $${quote.priceUsd.toFixed(2)}, current: $${freshPreview.priceUsd.toFixed(2)}`
+    );
+  }
+
+  const result = await fetch(
+    `${PORKBUN_BASE}/domain/create/${encodeURIComponent(quote.domain)}`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-API-Key": env.PORKBUN_API_KEY,
+        "X-Secret-API-Key": env.PORKBUN_SECRET_KEY,
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({
+        dryRun: false,
+        cost: usdToPorkbunCost(freshPreview.priceUsd),
+        agreeToTerms: "yes",
+        autoRenew: false,
+      }),
+    }
+  );
+
+  const text = await result.text();
+
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { status: "ERROR", message: text };
+  }
+
+  if (!result.ok || String(data.status).toUpperCase() === "ERROR") {
+    throw new Error(data.message || "Porkbun purchase failed.");
+  }
+
+  return {
+    buildVersion: BUILD_VERSION,
+    success: true,
+    domain: quote.domain,
+    priceUsd: freshPreview.priceUsd,
+    cost: usdToPorkbunCost(freshPreview.priceUsd),
+    autoRenew: false,
+    purchasedAt: new Date().toISOString(),
+    porkbun: data,
+  };
+}
+
+function renderApprovePage(quote, quoteToken, env) {
+  const price = Number(quote.priceUsd).toFixed(2);
+  const expectedConfirmation = `AL ${quote.domain} ${price}`;
+  const purchaseEnabled = env.PURCHASE_ENABLED === "true";
+
+  return `<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Domain Onayı</title>
+  <style>
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 24px; background: #f6f6f6; color: #111; }
+    .card { max-width: 520px; margin: 0 auto; background: white; border-radius: 18px; padding: 22px; box-shadow: 0 8px 30px rgba(0,0,0,.08); }
+    .badge { display: inline-block; padding: 6px 10px; border-radius: 999px; background: ${purchaseEnabled ? "#e7f8ed" : "#fff3cd"}; font-size: 13px; margin-bottom: 16px; }
+    h1 { font-size: 24px; margin: 0 0 16px; }
+    .domain { font-size: 22px; font-weight: 700; word-break: break-word; margin: 14px 0; }
+    .price { font-size: 32px; font-weight: 800; margin: 14px 0; }
+    .muted { color: #555; font-size: 14px; line-height: 1.5; }
+    button { width: 100%; border: 0; border-radius: 14px; padding: 16px; font-size: 18px; font-weight: 800; background: #111; color: white; margin-top: 20px; }
+    .warn { background: #fff3cd; padding: 12px; border-radius: 12px; margin-top: 14px; font-size: 14px; }
+    .safe { background: #e7f8ed; padding: 12px; border-radius: 12px; margin-top: 14px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${purchaseEnabled ? "Satın alma açık" : "Test modu: satın alma kapalı"}</div>
+    <h1>Domain Alım Onayı</h1>
+    <div class="domain">${escapeHtml(quote.domain)}</div>
+    <div class="price">$${escapeHtml(price)}</div>
+    <p class="muted">Auto-renew kapalı. Token süresi sınırlı. Linki açmak satın alma yapmaz; yalnızca butona basınca işlem denenir.</p>
+    ${purchaseEnabled ? `<div class="safe">Butona basarsan gerçek satın alma denenir.</div>` : `<div class="warn">PURCHASE_ENABLED=false. Butona bassan bile para çekilmez; sadece güvenlik testi yapılır.</div>`}
+    <form method="POST" action="/approve">
+      <input type="hidden" name="quoteToken" value="${escapeHtml(quoteToken)}">
+      <input type="hidden" name="confirmation" value="${escapeHtml(expectedConfirmation)}">
+      <button type="submit">${purchaseEnabled ? "AL ve satın al" : "Test et"}</button>
+    </form>
+  </div>
+</body>
+</html>`;
+}
+
+function renderMessagePage(title, message, details = "") {
+  return `<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(title)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 24px; background: #f6f6f6; color: #111; }
+    .card { max-width: 520px; margin: 0 auto; background: white; border-radius: 18px; padding: 22px; box-shadow: 0 8px 30px rgba(0,0,0,.08); }
+    h1 { font-size: 24px; margin: 0 0 16px; }
+    p { font-size: 16px; line-height: 1.5; }
+    pre { white-space: pre-wrap; background: #f3f3f3; padding: 12px; border-radius: 12px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(message)}</p>
+    ${details ? `<pre>${escapeHtml(details)}</pre>` : ""}
+  </div>
+</body>
+</html>`;
 }
 
 export default {
@@ -277,6 +426,8 @@ export default {
     }
 
     try {
+      const url = new URL(request.url);
+
       if (
         !env.PORKBUN_API_KEY ||
         !env.PORKBUN_SECRET_KEY ||
@@ -292,6 +443,58 @@ export default {
         );
       }
 
+      if (url.pathname === "/approve" && request.method === "GET") {
+        const quoteToken = url.searchParams.get("quoteToken") || "";
+        const quote = await verifyQuoteToken(quoteToken, env);
+        return htmlResponse(renderApprovePage(quote, quoteToken, env));
+      }
+
+      if (url.pathname === "/approve" && request.method === "POST") {
+        const form = await request.formData();
+        const quoteToken = String(form.get("quoteToken") || "");
+        const confirmation = String(form.get("confirmation") || "");
+        const quote = await verifyQuoteToken(quoteToken, env);
+        const expectedConfirmation = `AL ${quote.domain} ${Number(quote.priceUsd).toFixed(2)}`;
+
+        if (confirmation !== expectedConfirmation) {
+          return htmlResponse(
+            renderMessagePage(
+              "Onay reddedildi",
+              "Exact AL confirmation eşleşmedi. Satın alma yapılmadı."
+            ),
+            409
+          );
+        }
+
+        if (env.PURCHASE_ENABLED !== "true") {
+          return htmlResponse(
+            renderMessagePage(
+              "Test başarılı",
+              "Approve link çalışıyor. PURCHASE_ENABLED=false olduğu için satın alma yapılmadı.",
+              `Domain: ${quote.domain}\nPrice: $${Number(quote.priceUsd).toFixed(2)}\nBuild: ${BUILD_VERSION}`
+            )
+          );
+        }
+
+        const idempotencyKey =
+          "approve-" +
+          (await hmacSign(
+            `purchase:${quote.domain}:${quote.priceUsd}:${quote.issuedAt}`,
+            env.QUOTE_SIGNING_SECRET
+          ));
+
+        const purchase = await purchaseFromQuote(quote, env, idempotencyKey);
+
+        return htmlResponse(
+          renderMessagePage(
+            "Satın alma tamamlandı",
+            `${purchase.domain} başarıyla satın alındı.`,
+            `Price: $${Number(purchase.priceUsd).toFixed(2)}\nAuto-renew: false\nBuild: ${BUILD_VERSION}`
+          ),
+          201
+        );
+      }
+
       if (!requireAuth(request, env)) {
         return jsonResponse(
           {
@@ -302,8 +505,6 @@ export default {
         );
       }
 
-      const url = new URL(request.url);
-
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({
           ok: true,
@@ -313,6 +514,7 @@ export default {
           explicitApprovalRequired: true,
           quoteTtlMinutes: 30,
           previewUsesCreate: false,
+          approveLinkEnabled: true,
         });
       }
 
@@ -348,7 +550,7 @@ export default {
           );
         }
 
-        return jsonResponse(await previewPurchase(domain, env));
+        return jsonResponse(await previewPurchase(domain, env, url.origin));
       }
 
       if (request.method === "POST" && url.pathname === "/purchase") {
@@ -389,76 +591,9 @@ export default {
           );
         }
 
-        const freshPreview = await previewPurchase(quote.domain, env);
+        const purchase = await purchaseFromQuote(quote, env, idempotencyKey);
 
-        if (!freshPreview.allowed) {
-          return jsonResponse(freshPreview, 409);
-        }
-
-        if (freshPreview.priceUsd > quote.priceUsd) {
-          return jsonResponse(
-            {
-              buildVersion: BUILD_VERSION,
-              error: "Price increased after approval. A new approval is required.",
-              approvedPriceUsd: quote.priceUsd,
-              currentPriceUsd: freshPreview.priceUsd,
-            },
-            409
-          );
-        }
-
-        const result = await fetch(
-          `${PORKBUN_BASE}/domain/create/${encodeURIComponent(quote.domain)}`,
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "X-API-Key": env.PORKBUN_API_KEY,
-              "X-Secret-API-Key": env.PORKBUN_SECRET_KEY,
-              "Idempotency-Key": idempotencyKey,
-            },
-            body: JSON.stringify({
-              dryRun: false,
-              cost: usdToPorkbunCost(freshPreview.priceUsd),
-              agreeToTerms: "yes",
-              autoRenew: false,
-            }),
-          }
-        );
-
-        const text = await result.text();
-
-        let data;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          data = { status: "ERROR", message: text };
-        }
-
-        if (!result.ok || String(data.status).toUpperCase() === "ERROR") {
-          return jsonResponse(
-            {
-              buildVersion: BUILD_VERSION,
-              error: "Porkbun purchase failed.",
-              porkbun: data,
-            },
-            502
-          );
-        }
-
-        return jsonResponse(
-          {
-            buildVersion: BUILD_VERSION,
-            success: true,
-            domain: quote.domain,
-            priceUsd: freshPreview.priceUsd,
-            cost: usdToPorkbunCost(freshPreview.priceUsd),
-            autoRenew: false,
-            purchasedAt: new Date().toISOString(),
-            porkbun: data,
-          },
-          201
-        );
+        return jsonResponse(purchase, 201);
       }
 
       return jsonResponse(
@@ -469,6 +604,8 @@ export default {
             "GET /health",
             "GET /check?domain=example.com",
             "POST /preview",
+            "GET /approve?quoteToken=...",
+            "POST /approve",
             "POST /purchase",
           ],
         },
