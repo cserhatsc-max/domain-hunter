@@ -43,11 +43,13 @@ async function hmacSign(payload, secret) {
     false,
     ["sign"]
   );
+
   const signature = await crypto.subtle.sign(
     "HMAC",
     key,
     new TextEncoder().encode(payload)
   );
+
   return btoa(String.fromCharCode(...new Uint8Array(signature)))
     .replaceAll("+", "-")
     .replaceAll("/", "_")
@@ -62,8 +64,10 @@ function base64urlEncode(value) {
 }
 
 function base64urlDecode(value) {
-  const padded = value.replaceAll("-", "+").replaceAll("_", "/")
-    + "=".repeat((4 - (value.length % 4)) % 4);
+  const padded =
+    value.replaceAll("-", "+").replaceAll("_", "/") +
+    "=".repeat((4 - (value.length % 4)) % 4);
+
   return JSON.parse(decodeURIComponent(escape(atob(padded))));
 }
 
@@ -76,12 +80,16 @@ async function createQuoteToken(payload, env) {
 async function verifyQuoteToken(token, env) {
   const [encoded, signature] = String(token || "").split(".");
   if (!encoded || !signature) throw new Error("Invalid quote token.");
+
   const expected = await hmacSign(encoded, env.QUOTE_SIGNING_SECRET);
   if (signature !== expected) throw new Error("Quote signature is invalid.");
+
   const payload = base64urlDecode(encoded);
+
   if (!payload.expiresAt || Date.now() > payload.expiresAt) {
     throw new Error("Quote expired. Run a new preview.");
   }
+
   return payload;
 }
 
@@ -97,6 +105,7 @@ async function porkbun(path, env, body = {}) {
   });
 
   const text = await response.text();
+
   let data;
   try {
     data = JSON.parse(text);
@@ -107,6 +116,11 @@ async function porkbun(path, env, body = {}) {
   if (!response.ok) {
     throw new Error(data.message || `Porkbun HTTP ${response.status}`);
   }
+
+  if (String(data.status || "").toUpperCase() === "ERROR") {
+    throw new Error(data.message || "Porkbun returned an error.");
+  }
+
   return data;
 }
 
@@ -120,18 +134,13 @@ function isAvailable(result) {
   const value =
     data?.avail ??
     data?.available ??
-    data?.availability ??
-    data?.status;
+    data?.availability;
 
   if (typeof value === "boolean") return value;
 
   const text = String(value ?? "").toLowerCase().trim();
 
-  return (
-    text === "yes" ||
-    text === "true" ||
-    text === "available"
-  );
+  return text === "yes" || text === "true" || text === "available";
 }
 
 function getPrice(result) {
@@ -153,6 +162,17 @@ function getPrice(result) {
   const price = Number(cleaned);
 
   return Number.isFinite(price) ? price : null;
+}
+
+function usdToPorkbunCost(priceUsd) {
+  const price = Number(priceUsd);
+  const cost = Math.round(price * 100);
+
+  if (!Number.isInteger(cost) || cost <= 0) {
+    throw new Error("Cost must be a positive integer in pennies.");
+  }
+
+  return cost;
 }
 
 function isPremium(result) {
@@ -195,44 +215,70 @@ async function previewPurchase(domain, env) {
   const maxPerDomain = Number(env.MAX_DOMAIN_PRICE_USD || "15");
 
   const reasons = [];
+
   if (!checked.available) reasons.push("Domain is not available.");
   if (checked.premium) reasons.push("Premium domains are blocked.");
   if (checked.priceUsd == null) reasons.push("Price could not be verified.");
+
   if (checked.priceUsd != null && checked.priceUsd > maxPerDomain) {
     reasons.push(`Price exceeds per-domain limit of $${maxPerDomain}.`);
   }
-  if (reasons.length) return { allowed: false, reasons, checked };
 
-  const dryRun = await porkbun(`/domain/create/${encodeURIComponent(domain)}`, env, {
-    dryRun: true,
-    autoRenew: false,
-  });
+  if (reasons.length) {
+    return {
+      allowed: false,
+      reasons,
+      checked,
+    };
+  }
+
+  const quotedCost = usdToPorkbunCost(checked.priceUsd);
+
+  const dryRun = await porkbun(
+    `/domain/create/${encodeURIComponent(domain)}`,
+    env,
+    {
+      dryRun: true,
+      cost: quotedCost,
+      agreeToTerms: "yes",
+      autoRenew: false,
+    }
+  );
 
   const dryPrice = getPrice(dryRun) ?? checked.priceUsd;
+
   if (dryPrice > maxPerDomain) {
     return {
       allowed: false,
       reasons: [`Dry-run price exceeds per-domain limit of $${maxPerDomain}.`],
       checked,
+      dryRun,
     };
   }
 
   const issuedAt = Date.now();
   const expiresAt = issuedAt + QUOTE_TTL_SECONDS * 1000;
-  const confirmationPhrase = `AL ${domain} ${dryPrice.toFixed(2)}`;
+  const finalPrice = Number(dryPrice.toFixed(2));
+  const finalCost = usdToPorkbunCost(finalPrice);
+
+  const confirmationPhrase = `AL ${domain} ${finalPrice.toFixed(2)}`;
+
   const quote = {
     domain,
-    priceUsd: Number(dryPrice.toFixed(2)),
+    priceUsd: finalPrice,
+    cost: finalCost,
     issuedAt,
     expiresAt,
     autoRenew: false,
   };
+
   const quoteToken = await createQuoteToken(quote, env);
 
   return {
     allowed: true,
     domain,
     priceUsd: quote.priceUsd,
+    cost: quote.cost,
     maxPerDomainUsd: maxPerDomain,
     autoRenew: false,
     checkedAt: checked.checkedAt,
@@ -245,7 +291,9 @@ async function previewPurchase(domain, env) {
 
 export default {
   async fetch(request, env) {
-    if (request.method === "OPTIONS") return new Response(null, { status: 204 });
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204 });
+    }
 
     try {
       if (
@@ -254,7 +302,10 @@ export default {
         !env.PROXY_API_TOKEN ||
         !env.QUOTE_SIGNING_SECRET
       ) {
-        return jsonResponse({ error: "Required Worker secrets are missing." }, 500);
+        return jsonResponse(
+          { error: "Required Worker secrets are missing." },
+          500
+        );
       }
 
       if (!requireAuth(request, env)) {
@@ -276,7 +327,9 @@ export default {
       if (request.method === "GET" && url.pathname === "/check") {
         const domain = normalizeDomain(url.searchParams.get("domain"));
         const error = validateDomain(domain);
+
         if (error) return jsonResponse({ error }, 400);
+
         return jsonResponse(await checkDomain(domain, env));
       }
 
@@ -284,7 +337,9 @@ export default {
         const input = await request.json();
         const domain = normalizeDomain(input.domain);
         const error = validateDomain(domain);
+
         if (error) return jsonResponse({ error }, 400);
+
         return jsonResponse(await previewPurchase(domain, env));
       }
 
@@ -297,27 +352,41 @@ export default {
         const quote = await verifyQuoteToken(input.quoteToken, env);
 
         const expectedConfirmation = `AL ${quote.domain} ${quote.priceUsd.toFixed(2)}`;
+
         if (input.confirmation !== expectedConfirmation) {
-          return jsonResponse({
-            error: "Exact explicit approval is required.",
-            requiredConfirmation: expectedConfirmation,
-          }, 409);
+          return jsonResponse(
+            {
+              error: "Exact explicit approval is required.",
+              requiredConfirmation: expectedConfirmation,
+            },
+            409
+          );
         }
 
         const idempotencyKey = request.headers.get("idempotency-key");
+
         if (!idempotencyKey || idempotencyKey.length < 16) {
-          return jsonResponse({ error: "A unique Idempotency-Key header is required." }, 400);
+          return jsonResponse(
+            { error: "A unique Idempotency-Key header is required." },
+            400
+          );
         }
 
         const freshPreview = await previewPurchase(quote.domain, env);
-        if (!freshPreview.allowed) return jsonResponse(freshPreview, 409);
+
+        if (!freshPreview.allowed) {
+          return jsonResponse(freshPreview, 409);
+        }
 
         if (freshPreview.priceUsd > quote.priceUsd) {
-          return jsonResponse({
-            error: "Price increased after approval. A new approval is required.",
-            approvedPriceUsd: quote.priceUsd,
-            currentPriceUsd: freshPreview.priceUsd,
-          }, 409);
+          return jsonResponse(
+            {
+              error: "Price increased after approval. A new approval is required.",
+              approvedPriceUsd: quote.priceUsd,
+              currentPriceUsd: freshPreview.priceUsd,
+            },
+            409
+          );
         }
 
         const result = await fetch(
@@ -332,12 +401,15 @@ export default {
             },
             body: JSON.stringify({
               dryRun: false,
+              cost: usdToPorkbunCost(freshPreview.priceUsd),
+              agreeToTerms: "yes",
               autoRenew: false,
             }),
           }
         );
 
         const text = await result.text();
+
         let data;
         try {
           data = JSON.parse(text);
@@ -346,7 +418,13 @@ export default {
         }
 
         if (!result.ok || String(data.status).toUpperCase() === "ERROR") {
-          return jsonResponse({ error: "Porkbun purchase failed.", porkbun: data }, 502);
+          return jsonResponse(
+            {
+              error: "Porkbun purchase failed.",
+              porkbun: data,
+            },
+            502
+          );
         }
 
         return jsonResponse(
@@ -354,6 +432,7 @@ export default {
             success: true,
             domain: quote.domain,
             priceUsd: freshPreview.priceUsd,
+            cost: usdToPorkbunCost(freshPreview.priceUsd),
             autoRenew: false,
             purchasedAt: new Date().toISOString(),
             porkbun: data,
@@ -376,7 +455,9 @@ export default {
       );
     } catch (error) {
       return jsonResponse(
-        { error: error instanceof Error ? error.message : String(error) },
+        {
+          error: error instanceof Error ? error.message : String(error),
+        },
         500
       );
     }
