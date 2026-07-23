@@ -1,5 +1,6 @@
 const PORKBUN_BASE = "https://api.porkbun.com/api/json/v3";
 const QUOTE_TTL_SECONDS = 30 * 60;
+const BUILD_VERSION = "preview-no-dryrun-v2";
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -139,6 +140,7 @@ function isAvailable(result) {
   if (typeof value === "boolean") return value;
 
   const text = String(value ?? "").toLowerCase().trim();
+
   return text === "yes" || text === "true" || text === "available";
 }
 
@@ -186,6 +188,7 @@ function isPremium(result) {
   if (typeof value === "boolean") return value;
 
   const text = String(value ?? "").toLowerCase().trim();
+
   return text === "yes" || text === "true" || text === "premium";
 }
 
@@ -198,6 +201,7 @@ async function checkDomain(domain, env) {
   const data = result.response ?? result;
 
   return {
+    buildVersion: BUILD_VERSION,
     domain,
     available: isAvailable(data),
     priceUsd: getPrice(data),
@@ -224,6 +228,8 @@ async function previewPurchase(domain, env) {
 
   if (reasons.length) {
     return {
+      buildVersion: BUILD_VERSION,
+      previewUsesCreate: false,
       allowed: false,
       reasons,
       checked,
@@ -248,6 +254,8 @@ async function previewPurchase(domain, env) {
   const quoteToken = await createQuoteToken(quote, env);
 
   return {
+    buildVersion: BUILD_VERSION,
+    previewUsesCreate: false,
     allowed: true,
     domain,
     priceUsd: quote.priceUsd,
@@ -276,13 +284,22 @@ export default {
         !env.QUOTE_SIGNING_SECRET
       ) {
         return jsonResponse(
-          { error: "Required Worker secrets are missing." },
+          {
+            buildVersion: BUILD_VERSION,
+            error: "Required Worker secrets are missing.",
+          },
           500
         );
       }
 
       if (!requireAuth(request, env)) {
-        return jsonResponse({ error: "Unauthorized" }, 401);
+        return jsonResponse(
+          {
+            buildVersion: BUILD_VERSION,
+            error: "Unauthorized",
+          },
+          401
+        );
       }
 
       const url = new URL(request.url);
@@ -290,10 +307,12 @@ export default {
       if (request.method === "GET" && url.pathname === "/health") {
         return jsonResponse({
           ok: true,
+          buildVersion: BUILD_VERSION,
           service: "domain-hunter",
           purchaseEnabled: env.PURCHASE_ENABLED === "true",
           explicitApprovalRequired: true,
           quoteTtlMinutes: 30,
+          previewUsesCreate: false,
         });
       }
 
@@ -301,7 +320,16 @@ export default {
         const domain = normalizeDomain(url.searchParams.get("domain"));
         const error = validateDomain(domain);
 
-        if (error) return jsonResponse({ error }, 400);
+        if (error) {
+          return jsonResponse(
+            {
+              buildVersion: BUILD_VERSION,
+              error,
+            },
+            400
+          );
+        }
+
         return jsonResponse(await checkDomain(domain, env));
       }
 
@@ -310,13 +338,28 @@ export default {
         const domain = normalizeDomain(input.domain);
         const error = validateDomain(domain);
 
-        if (error) return jsonResponse({ error }, 400);
+        if (error) {
+          return jsonResponse(
+            {
+              buildVersion: BUILD_VERSION,
+              error,
+            },
+            400
+          );
+        }
+
         return jsonResponse(await previewPurchase(domain, env));
       }
 
       if (request.method === "POST" && url.pathname === "/purchase") {
         if (env.PURCHASE_ENABLED !== "true") {
-          return jsonResponse({ error: "Purchasing is disabled." }, 403);
+          return jsonResponse(
+            {
+              buildVersion: BUILD_VERSION,
+              error: "Purchasing is disabled.",
+            },
+            403
+          );
         }
 
         const input = await request.json();
@@ -326,6 +369,7 @@ export default {
         if (input.confirmation !== expectedConfirmation) {
           return jsonResponse(
             {
+              buildVersion: BUILD_VERSION,
               error: "Exact explicit approval is required.",
               requiredConfirmation: expectedConfirmation,
             },
@@ -337,7 +381,10 @@ export default {
 
         if (!idempotencyKey || idempotencyKey.length < 16) {
           return jsonResponse(
-            { error: "A unique Idempotency-Key header is required." },
+            {
+              buildVersion: BUILD_VERSION,
+              error: "A unique Idempotency-Key header is required.",
+            },
             400
           );
         }
@@ -351,6 +398,7 @@ export default {
         if (freshPreview.priceUsd > quote.priceUsd) {
           return jsonResponse(
             {
+              buildVersion: BUILD_VERSION,
               error: "Price increased after approval. A new approval is required.",
               approvedPriceUsd: quote.priceUsd,
               currentPriceUsd: freshPreview.priceUsd,
@@ -390,6 +438,7 @@ export default {
         if (!result.ok || String(data.status).toUpperCase() === "ERROR") {
           return jsonResponse(
             {
+              buildVersion: BUILD_VERSION,
               error: "Porkbun purchase failed.",
               porkbun: data,
             },
@@ -399,6 +448,7 @@ export default {
 
         return jsonResponse(
           {
+            buildVersion: BUILD_VERSION,
             success: true,
             domain: quote.domain,
             priceUsd: freshPreview.priceUsd,
@@ -413,6 +463,7 @@ export default {
 
       return jsonResponse(
         {
+          buildVersion: BUILD_VERSION,
           error: "Not found",
           routes: [
             "GET /health",
@@ -426,6 +477,7 @@ export default {
     } catch (error) {
       return jsonResponse(
         {
+          buildVersion: BUILD_VERSION,
           error: error instanceof Error ? error.message : String(error),
         },
         500
