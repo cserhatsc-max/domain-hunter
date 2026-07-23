@@ -1,6 +1,6 @@
 const PORKBUN_BASE = "https://api.porkbun.com/api/json/v3";
 const QUOTE_TTL_SECONDS = 30 * 60;
-const BUILD_VERSION = "approve-link-v1";
+const BUILD_VERSION = "approve-link-pin-v1";
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -271,8 +271,13 @@ async function previewPurchase(domain, env, origin = "") {
   };
 
   const quoteToken = await createQuoteToken(quote, env);
+
   const approveLink = origin
     ? `${origin}/approve?quoteToken=${encodeURIComponent(quoteToken)}`
+    : null;
+
+  const goLink = origin
+    ? `${origin}/go?domain=${encodeURIComponent(domain)}`
     : null;
 
   return {
@@ -289,7 +294,8 @@ async function previewPurchase(domain, env, origin = "") {
     confirmationPhrase,
     quoteToken,
     approveLink,
-    rule: "Opening the link does not purchase. Purchase requires pressing the approval button before expiry.",
+    goLink,
+    rule: "Opening the link does not purchase. Purchase requires PIN and pressing the approval button before expiry.",
   };
 }
 
@@ -371,6 +377,7 @@ function renderApprovePage(quote, quoteToken, env) {
     .domain { font-size: 22px; font-weight: 700; word-break: break-word; margin: 14px 0; }
     .price { font-size: 32px; font-weight: 800; margin: 14px 0; }
     .muted { color: #555; font-size: 14px; line-height: 1.5; }
+    input { width: 100%; box-sizing: border-box; border: 1px solid #ddd; border-radius: 14px; padding: 16px; font-size: 18px; margin-top: 16px; }
     button { width: 100%; border: 0; border-radius: 14px; padding: 16px; font-size: 18px; font-weight: 800; background: #111; color: white; margin-top: 20px; }
     .warn { background: #fff3cd; padding: 12px; border-radius: 12px; margin-top: 14px; font-size: 14px; }
     .safe { background: #e7f8ed; padding: 12px; border-radius: 12px; margin-top: 14px; font-size: 14px; }
@@ -382,11 +389,18 @@ function renderApprovePage(quote, quoteToken, env) {
     <h1>Domain Alım Onayı</h1>
     <div class="domain">${escapeHtml(quote.domain)}</div>
     <div class="price">$${escapeHtml(price)}</div>
-    <p class="muted">Auto-renew kapalı. Token süresi sınırlı. Linki açmak satın alma yapmaz; yalnızca butona basınca işlem denenir.</p>
-    ${purchaseEnabled ? `<div class="safe">Butona basarsan gerçek satın alma denenir.</div>` : `<div class="warn">PURCHASE_ENABLED=false. Butona bassan bile para çekilmez; sadece güvenlik testi yapılır.</div>`}
+    <p class="muted">Auto-renew kapalı. Token süresi sınırlı. Linki açmak satın alma yapmaz; PIN girip butona basınca işlem denenir.</p>
+    ${purchaseEnabled ? `<div class="safe">PIN girip butona basarsan gerçek satın alma denenir.</div>` : `<div class="warn">PURCHASE_ENABLED=false. PIN doğru olsa bile para çekilmez; sadece güvenlik testi yapılır.</div>`}
     <form method="POST" action="/approve">
       <input type="hidden" name="quoteToken" value="${escapeHtml(quoteToken)}">
       <input type="hidden" name="confirmation" value="${escapeHtml(expectedConfirmation)}">
+      <input
+        name="pin"
+        inputmode="numeric"
+        pattern="[0-9]{4,8}"
+        placeholder="PIN"
+        required
+      >
       <button type="submit">${purchaseEnabled ? "AL ve satın al" : "Test et"}</button>
     </form>
   </div>
@@ -443,6 +457,37 @@ export default {
         );
       }
 
+      if (url.pathname === "/go" && request.method === "GET") {
+        const domain = normalizeDomain(url.searchParams.get("domain"));
+        const error = validateDomain(domain);
+
+        if (error) {
+          return htmlResponse(
+            renderMessagePage("Geçersiz domain", error),
+            400
+          );
+        }
+
+        const preview = await previewPurchase(domain, env, url.origin);
+
+        if (!preview.allowed) {
+          return htmlResponse(
+            renderMessagePage(
+              "ALMA",
+              "Bu domain satın alma filtresinden geçmedi.",
+              JSON.stringify(preview, null, 2)
+            ),
+            409
+          );
+        }
+
+        const quote = await verifyQuoteToken(preview.quoteToken, env);
+
+        return htmlResponse(
+          renderApprovePage(quote, preview.quoteToken, env)
+        );
+      }
+
       if (url.pathname === "/approve" && request.method === "GET") {
         const quoteToken = url.searchParams.get("quoteToken") || "";
         const quote = await verifyQuoteToken(quoteToken, env);
@@ -453,6 +498,8 @@ export default {
         const form = await request.formData();
         const quoteToken = String(form.get("quoteToken") || "");
         const confirmation = String(form.get("confirmation") || "");
+        const pin = String(form.get("pin") || "");
+
         const quote = await verifyQuoteToken(quoteToken, env);
         const expectedConfirmation = `AL ${quote.domain} ${Number(quote.priceUsd).toFixed(2)}`;
 
@@ -466,11 +513,31 @@ export default {
           );
         }
 
+        if (!env.APPROVAL_PIN) {
+          return htmlResponse(
+            renderMessagePage(
+              "PIN ayarlı değil",
+              "APPROVAL_PIN secret eksik. Satın alma yapılmadı."
+            ),
+            500
+          );
+        }
+
+        if (pin !== env.APPROVAL_PIN) {
+          return htmlResponse(
+            renderMessagePage(
+              "PIN hatalı",
+              "PIN eşleşmedi. Satın alma yapılmadı."
+            ),
+            403
+          );
+        }
+
         if (env.PURCHASE_ENABLED !== "true") {
           return htmlResponse(
             renderMessagePage(
               "Test başarılı",
-              "Approve link çalışıyor. PURCHASE_ENABLED=false olduğu için satın alma yapılmadı.",
+              "PIN doğru. Approve link çalışıyor. PURCHASE_ENABLED=false olduğu için satın alma yapılmadı.",
               `Domain: ${quote.domain}\nPrice: $${Number(quote.priceUsd).toFixed(2)}\nBuild: ${BUILD_VERSION}`
             )
           );
@@ -515,6 +582,9 @@ export default {
           quoteTtlMinutes: 30,
           previewUsesCreate: false,
           approveLinkEnabled: true,
+          goLinkEnabled: true,
+          pinRequired: true,
+          pinConfigured: Boolean(env.APPROVAL_PIN),
         });
       }
 
@@ -604,6 +674,7 @@ export default {
             "GET /health",
             "GET /check?domain=example.com",
             "POST /preview",
+            "GET /go?domain=example.com",
             "GET /approve?quoteToken=...",
             "POST /approve",
             "POST /purchase",
